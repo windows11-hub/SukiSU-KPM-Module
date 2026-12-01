@@ -50,48 +50,30 @@ jobs:
         test -f "/opt/ddk/kdir/$KMI/.config" && echo "ok .config" || echo "MISSING .config"
         test -f "/opt/ddk/kdir/$KMI/Module.symvers" && echo "ok Module.symvers" || echo "MISSING Module.symvers"
 
-    - name: Patch modpost to restore CRC generation
+    - name: Keep the stock modpost (no CRC generation)
       run: |
         set -euxo pipefail
         KMI=${{ matrix.kmi }}
-        SRC="/opt/ddk/src/$KMI"
         KDIR="/opt/ddk/kdir/$KMI"
-        MODPOST="$SRC/scripts/mod/modpost.c"
+        SRC="/opt/ddk/src/$KMI"
 
-        if [ ! -f "$MODPOST" ]; then
-          echo "::error::modpost.c not found at $MODPOST"
-          exit 1
+        # The DDK ships a modpost whose check_exports() is commented out, so it
+        # emits no per-symbol CRCs and __versions ends up empty. That is exactly
+        # the shape kernelpatch.ko has, and the one that loads on the target.
+        #
+        # Re-enabling check_exports (which this workflow used to do) produces a
+        # populated __versions. check_version() then compares every entry
+        # against the RUNNING kernel: module_layout is compared first, and a
+        # DDK-vs-device CRC difference turns into
+        #   'disagrees about version of symbol module_layout'
+        # which the module loader returns as -ENOEXEC -- the bare
+        # 'Exec format error' userspace sees. An EMPTY table instead falls
+        # through check_version()'s loop and returns 1, so nothing is compared.
+        echo "leaving modpost unpatched: __versions will be empty"
+        grep -n 'check_exports' "$SRC/scripts/mod/modpost.c" | head -5 || true
+        if [ -x "$KDIR/scripts/mod/modpost" ]; then
+          echo "modpost present: $KDIR/scripts/mod/modpost"
         fi
-
-        # The DDK strips check_exports() so __versions stays empty; without it
-        # every MODVERSIONS kernel rejects the module with "no symbol version".
-        sed -i 's,//\t\tcheck_exports(mod);,\t\tcheck_exports(mod);,' "$MODPOST" || true
-        sed -i 's,//\t\ts->module = exp->module;,\t\ts->module = exp->module;,' "$MODPOST" || true
-        sed -i 's,^static void __attribute__((unused)) check_exports(,static void check_exports(,' "$MODPOST" || true
-
-        if ! grep -q "check_exports(mod);" "$MODPOST"; then
-          echo "::error::modpost patch pattern not found"
-          grep -n "check_exports" "$MODPOST" || true
-          exit 1
-        fi
-
-        rm -f "$KDIR/scripts/mod/modpost"
-        touch "$MODPOST"
-        gcc -O2 -c -I"$SRC/scripts/mod" -I"$SRC/scripts/include" -I"$KDIR/scripts/mod" \
-            -Dmain=file2alias_main "$SRC/scripts/mod/file2alias.c" -o /tmp/file2alias.o
-
-        MODS="$SRC/scripts/mod"
-        SRCS=""
-        for extra in symcheck.c symsearch.c; do
-          if [ -f "$MODS/$extra" ]; then SRCS="$SRCS $MODS/$extra"; fi
-        done
-
-        # shellcheck disable=SC2086
-        gcc -O2 -I"$SRC/scripts/mod" -I"$SRC/scripts/include" -I"$KDIR/scripts/mod" \
-            -o "$KDIR/scripts/mod/modpost" "$MODPOST" "$MODS/sumversion.c" $SRCS /tmp/file2alias.o
-
-        test -x "$KDIR/scripts/mod/modpost"
-        echo "modpost rebuilt"
 
     - name: Match target vermagic
       run: |
@@ -166,31 +148,9 @@ jobs:
         # reference build does not have.
         llvm-strip -d "$BUILT"
 
-        # The reference module (kernelpatch.ko) carries an EMPTY __versions:
-        # it was built by a kernel whose modpost emitted no CRCs, so the
-        # loader takes the has_crcs==0 path in same_magic() and compares the
-        # whole vermagic string. Ours is produced by a DDK whose modpost we
-        # patched to emit CRCs, which takes the OTHER branch and makes the
-        # kernel compare every __versions entry against this device.
-        #
-        # Empting the section restores the reference behaviour: no per-symbol
-        # CRC check, and the vermagic we stamp is the only identity that
-        # matters. --remove-section keeps the file a valid module.
-        if readelf -SW "$BUILT" 2>/dev/null | grep -q __versions; then
-          objcopy --remove-section=__versions "$BUILT" "$BUILT.novers" 2>/dev/null || true
-          if [ -s "$BUILT.novers" ]; then
-            mv "$BUILT.novers" "$BUILT"
-            echo "removed __versions to match the reference module"
-          fi
-        fi
-
-        # .note.gnu.property is absent from the reference build; drop it too.
-        if readelf -SW "$BUILT" 2>/dev/null | grep -q gnu.property; then
-          objcopy --remove-section=.note.gnu.property "$BUILT" "$BUILT.np" 2>/dev/null || true
-          if [ -s "$BUILT.np" ]; then mv "$BUILT.np" "$BUILT"; fi
-        fi
-        echo "=== after shape match ==="
-        readelf -SW "$BUILT" 2>/dev/null | grep -E "versions|gnu.property|this_module" || true
+        # __versions must stay EMPTY, like kernelpatch.ko: an empty table makes
+        # check_version() skip every symbol, a populated one compares them.
+        readelf -SW "$BUILT" 2>/dev/null | grep -E "__versions|this_module" || true
         echo "=== after strip ==="
         ls -la "$BUILT"
 
