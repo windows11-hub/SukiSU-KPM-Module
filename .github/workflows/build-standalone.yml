@@ -119,11 +119,20 @@ jobs:
         nm -g --defined-only "$BUILT" > /tmp/glob.txt 2>/dev/null || true
         cat /tmp/glob.txt || true
 
-        # Only the manager's own identity symbols would collide with a resident
-        # kernelsu.ko. sukisu_compact_find_symbol / sukisu_super_* are the KPM
-        # environment API a .kpm resolves against, and kpm_* is this loader's
-        # own surface -- those must stay.
-        if grep -qE ' [TDB] (ksu_init|ksu_allowlist|ksu_domain|ksu_manager_appid|is_manager|ksu_is_allow_uid)' /tmp/glob.txt; then
+        # Only the manager identity symbols would collide with a resident
+        # kernelsu.ko. ksu_init_symbol_resolver / ksu_resolve_symbol_for_
+        # functable_hook are THIS module helpers, and sukisu_compact_find_
+        # symbol / sukisu_super_* are the KPM environment API -- all stay.
+        COLLIDED=0
+        for sym in ksu_is_allow_uid_for_current ksu_uid_should_umount \
+                   ksu_manager_appid ksu_allowlist_init ksu_allowlist_exit \
+                   is_manager ksu_domain ksu_cred_init; do
+          if awk -v s="$sym" '$1 ~ /^[0-9a-f]+$/ && $3 == s { found=1 } END { exit !found }' /tmp/glob.txt; then
+            echo "::error::exports manager identity symbol: $sym"
+            COLLIDED=1
+          fi
+        done
+        if [ "$COLLIDED" = "1" ]; then
           echo "::error::module exports manager identity symbols - it would collide"
           exit 1
         fi
