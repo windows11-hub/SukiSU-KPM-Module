@@ -448,8 +448,8 @@ static int __init kpm_standalone_init(void)
         goto err_class;
     }
 
-    pr_info("kpm: ready at /dev/kpm_standalone (kpver=%d ioctl=0x%08x)\n",
-            kpm_kpver, KPM_IOCTL);
+    pr_info("kpm: ready at /dev/kpm_standalone (kpver=%d ioctl=0x%08lx)\n",
+            kpm_kpver, (unsigned long)KPM_IOCTL);
 
     if (!kpm_autoload || !kpm_path || !*kpm_path) {
         pr_info("kpm: no kpm_path given; node ready, nothing loaded\n");
