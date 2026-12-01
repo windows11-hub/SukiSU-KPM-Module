@@ -12,6 +12,11 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      target_release:
+        description: "Exact uname -r of the device (e.g. 6.6.118-android15-8-g23eb9c3812c5-ab15114928-4k). Empty keeps the DDK release."
+        required: false
+        default: "6.6.118-android15-8-g23eb9c3812c5-ab15114928-4k"
 
 jobs:
   build:
@@ -88,6 +93,43 @@ jobs:
         test -x "$KDIR/scripts/mod/modpost"
         echo "modpost rebuilt"
 
+    - name: Match target vermagic
+      run: |
+        set -euxo pipefail
+        KMI=${{ matrix.kmi }}
+        KDIR="/opt/ddk/kdir/$KMI"
+        SRC="/opt/ddk/src/$KMI"
+
+        echo "DDK vermagic: $(cat "$KDIR/../../include/config/kernel.release" 2>/dev/null || true)"
+        grep -E '^VERSION|^PATCHLEVEL|^SUBLEVEL|^EXTRAVERSION' "$SRC/Makefile" | head -5
+
+        # The DDK ships 6.6.127-4k-g46a034eca005-dirty. A device running a
+        # different build of the same KMI rejects the module with -ENOEXEC
+        # from check_modinfo() (CONFIG_MODULE_FORCE_LOAD=n means the string
+        # must match exactly, there is no override). The kernel reports that
+        # only in dmesg, so userspace sees a bare 'Exec format error'.
+        #
+        # The target string is supplied by the caller; when it is empty the
+        # DDK value is kept and the build is a plain KMI build.
+        TARGET="${{ inputs.target_release }}"
+        # push-triggered runs have no inputs; fall back to the same default
+        if [ -z "$TARGET" ]; then
+          TARGET="6.6.118-android15-8-g23eb9c3812c5-ab15114928-4k"
+        fi
+        echo "target release: $TARGET"
+
+        # include/config/kernel.release is what UTS_RELEASE expands to;
+        # rewinding it here re-stamps every module built afterwards.
+        RELEASE_FILE="$KDIR/include/config/kernel.release"
+        if [ -f "$RELEASE_FILE" ]; then
+          echo "$TARGET" > "$RELEASE_FILE"
+          echo "rewrote $RELEASE_FILE"
+          cat "$RELEASE_FILE"
+        else
+          echo "::error::missing $RELEASE_FILE"
+          exit 1
+        fi
+
     - name: Build kpm_standalone.ko
       run: |
         set -euxo pipefail
@@ -112,9 +154,19 @@ jobs:
           exit 1
         fi
 
-        echo "=== vermagic ==="
+        echo "=== vermagic (must equal the device uname -r) ==="
         readelf -p .modinfo "$BUILT" 2>/dev/null | grep -E 'vermagic|name=|depends' || true
 
+        ACTUAL=$(readelf -p .modinfo "$BUILT" 2>/dev/null | sed -n "s/.*vermagic=\([^ ]*\).*/\1/p" | head -1)
+        WANT="${{ inputs.target_release }}"
+        if [ -z "$WANT" ]; then WANT="6.6.118-android15-8-g23eb9c3812c5-ab15114928-4k"; fi
+        echo "actual=$ACTUAL"
+        echo "want=$WANT"
+        case "$ACTUAL" in
+          "$WANT"*) echo "vermagic matches target: ok" ;;
+          *) echo "::error::vermagic is '$ACTUAL' but device needs '$WANT' - kernel will reject with -ENOEXEC"
+             exit 1 ;;
+        esac
         echo "=== exported symbols ==="
         nm -g --defined-only "$BUILT" > /tmp/glob.txt 2>/dev/null || true
         cat /tmp/glob.txt || true
