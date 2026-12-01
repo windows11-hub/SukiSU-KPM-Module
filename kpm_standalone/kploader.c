@@ -36,6 +36,15 @@
 #include "compact.h"
 #include "symbol_resolver.h"
 
+/*
+ * filp_open()/kernel_read() (used by kpm_load_module_path below) live in the
+ * VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver namespace on GKI.
+ * Without this import modpost fails the build with "uses symbol ... but does
+ * not import it", and on a kernel that enforces namespaces the module would
+ * refuse to load.
+ */
+MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+
 #define SZ_128M 0x08000000
 
 #define align(X) ALIGN(X, PAGE_SIZE)
