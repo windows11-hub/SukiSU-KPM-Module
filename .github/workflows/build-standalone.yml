@@ -3,16 +3,15 @@ name: Build standalone KPM loader
 # Builds kpm_standalone.ko for each KMI from the DDK container, then checks the
 # two things that decide whether the module can load at all on a MODVERSIONS
 # kernel: a non-empty __versions section, and a vermagic that matches the target.
+#
+# Note on paths: inside a job container, github.workspace can resolve to a host
+# path that does not exist in the container. Everything below uses $(pwd) /
+# relative paths instead, which is where actions/checkout actually put the tree.
 
 on:
   push:
     branches: [master]
   workflow_dispatch:
-    inputs:
-      kmi:
-        description: "Single KMI to build (empty = all)"
-        required: false
-        default: ""
 
 jobs:
   build:
@@ -34,17 +33,17 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v6
 
-    - name: Show DDK layout
+    - name: Show layout
       run: |
         set -uxo pipefail
+        echo "pwd=$(pwd)"
+        ls -la | sed -n '1,30p'
+        echo "--- kpm_standalone ---"
+        ls -la kpm_standalone 2>&1 | sed -n '1,30p'
+        echo "--- DDK kdir essentials ---"
         KMI=${{ matrix.kmi }}
-        echo "KMI=$KMI"
-        ls -la "/opt/ddk/src/$KMI" 2>&1 | sed -n '1,15p'
-        ls -la "/opt/ddk/kdir/$KMI" 2>&1 | sed -n '1,15p'
         test -f "/opt/ddk/kdir/$KMI/.config" && echo "ok .config" || echo "MISSING .config"
         test -f "/opt/ddk/kdir/$KMI/Module.symvers" && echo "ok Module.symvers" || echo "MISSING Module.symvers"
-        echo "--- modpost present? ---"
-        ls -la "/opt/ddk/kdir/$KMI/scripts/mod/modpost" 2>&1 || true
 
     - name: Patch modpost to restore CRC generation
       run: |
@@ -93,15 +92,15 @@ jobs:
       run: |
         set -euxo pipefail
         KMI=${{ matrix.kmi }}
-        WS="${{ github.workspace }}"
         KDIR="/opt/ddk/kdir/$KMI"
+        ROOT="$(pwd)"
+        echo "ROOT=$ROOT"
 
-        cd "$WS"
-        CONFIG_KPM=y KBUILD_MODPOST_WARN=1 CC=clang make KDIR="$KDIR" -C . all
+        cd "$ROOT/kpm_standalone"
+        CONFIG_KPM=y KBUILD_MODPOST_WARN=1 CC=clang make KDIR="$KDIR" all
 
         echo "=== produced ==="
         ls -la *.ko 2>/dev/null || true
-        find . -maxdepth 2 -name '*.ko' -print
 
         BUILT=kpm_standalone.ko
         test -s "$BUILT" || { echo "::error::no kpm_standalone.ko"; exit 1; }
@@ -118,23 +117,23 @@ jobs:
 
         echo "=== must NOT export manager symbols ==="
         nm -g --defined-only "$BUILT" > /tmp/glob.txt 2>/dev/null || true
-        cat /tmp/glob.txt
-        if grep -qE ' (T|D|B) (ksu_|sukisu_)' /tmp/glob.txt; then
+        cat /tmp/glob.txt || true
+        if grep -qE ' [TDB] (ksu_|sukisu_)' /tmp/glob.txt; then
           echo "::error::module still exports manager symbols - it would collide"
           exit 1
         fi
 
-        mkdir -p out
-        cp "$BUILT" "out/${KMI}_kpm_standalone.ko"
-        ls -la out/
+        mkdir -p "$ROOT/out"
+        cp "$BUILT" "$ROOT/out/${KMI}_kpm_standalone.ko"
+        ls -la "$ROOT/out"
 
     - name: Dump on failure
       if: always()
       run: |
-        WS="${{ github.workspace }}"
-        ls -la "$WS" || true
-        ls -la "$WS/out" 2>&1 || true
-        find "$WS" -name '*.ko' -print 2>/dev/null | sed -n '1,20p' || true
+        echo "pwd=$(pwd)"
+        ls -la || true
+        ls -la out 2>&1 || true
+        find . -name '*.ko' -print 2>/dev/null | sed -n '1,20p' || true
 
     - name: Upload artifact
       if: always()
