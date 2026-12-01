@@ -1,22 +1,26 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * Standalone KPM loader -- full version with a /dev control node.
+ * Standalone KPM loader -- supercall edition.
  *
- * Derived from SukiSU-KPM-Module kernel/kpm/kpm.c (GPL-2.0-or-later,
- * Copyright (C) 2025 Liankong <xhsw.new@outlook.com>), itself a port of
- * KernelPatch's KPM format.
+ * Loader core ported from SukiSU-KPM-Module kernel/kpm (GPL-2.0-or-later,
+ * Copyright (C) 2025 Liankong <xhsw.new@outlook.com>), a KernelPatch port.
  *
- * The original ships this loader inside kernelsu.ko, so it can only run when
- * that exact manager module is resident, and it owns the manager's /dev ioctl
- * node. Two consequences made it unusable next to MapleSU:
+ * Why supercall instead of /dev or module params
+ * ----------------------------------------------
+ *   module params : one shot at insmod time, no way to add a second KPM
+ *   /dev node     : needs a pushed userspace binary just to talk to it,
+ *                   and grabs a device minor
+ *   supercall     : any process that already has root triggers it through a
+ *                   normal syscall, then gets an fd it can ioctl. No extra
+ *                   binary, no device node, no minor to fight over.
  *
- *   1. A second kernelsu.ko collides on the manager's exported symbols.
- *   2. There is exactly one manager ioctl node, so no second KPM front end.
+ * Mechanism (same trick as SukiSU):
+ *   1. a kprobe on reboot(2) inspects the first two arguments
+ *   2. if they equal the magic pair, an anonymous inode file is queued onto
+ *      the CALLING task via task_work, so the fd lands in the caller
+ *   3. the caller ioctls that fd; each ioctl is one struct kpm_cmd
  *
- * This module keeps the loader and drops the manager: it exports nothing the
- * manager owns and registers its OWN char device at /dev/kpm_standalone with a
- * DIFFERENT ioctl number, so it sits next to a resident manager without
- * fighting over a device minor.
+ * Access policy: root or CAP_SYS_BOOT, nothing else.
  */
 
 #include <linux/kernel.h>
@@ -27,42 +31,57 @@
 #include <linux/kallsyms.h>
 #include <linux/version.h>
 #include <linux/fs.h>
-#include <linux/cdev.h>
-#include <linux/device.h>
+#include <linux/file.h>
+#include <linux/fdtable.h>
+#include <linux/anon_inodes.h>
 #include <linux/uaccess.h>
 #include <linux/slab.h>
 #include <linux/ioctl.h>
 #include <linux/mutex.h>
+#include <linux/kprobes.h>
+#include <linux/ptrace.h>
+#include <linux/task_work.h>
+#include <linux/sched.h>
+#include <linux/capability.h>
+#include <linux/cred.h>
 
 #include "kpm.h"
 #include "kploader.h"
 #include "compact.h"
 #include "symbol_resolver.h"
 
-/*
- * filp_open()/kernel_read() (used by kpm_load_module_path) live in the
- * VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver namespace on GKI.
- * Without this import modpost fails with "uses symbol ... but does not import
- * it", and a namespace-enforcing kernel would refuse to load the module.
- */
 MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 
-/* ---------------------------------------------------------------------- */
-/* Control ABI                                                            */
-/* ---------------------------------------------------------------------- */
+/* ---------------- supercall trigger ---------------- */
 
-/*
- * Command codes keep the SukiSU KPM numbering so an existing userspace helper
- * talks to this node unchanged; only the ioctl NUMERIC differs, which is what
- * keeps us off the manager's minor.
- */
-#define KPM_CMD_LOAD     1   /* arg1 = path, arg2 = args string           */
-#define KPM_CMD_UNLOAD   2   /* arg1 = module name                         */
-#define KPM_CMD_NUM      3   /* count returned in result                   */
-#define KPM_CMD_LIST     4   /* arg1 = user buffer, arg2 = length          */
-#define KPM_CMD_INFO     5   /* arg1 = name, arg2 = out buffer             */
-#define KPM_CMD_CONTROL  6   /* arg1 = name, arg2 = ctl args               */
-#define KPM_CMD_VERSION  7   /* arg1 = buffer, arg2 = length               */
+#define KSU_INSTALL_MAGIC1 0xDEADBEEFu
+#define KSU_INSTALL_MAGIC2 0xCAFEBABEu
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+#define KPM_REBOOT_SYMBOL "__arm64_sys_reboot"
+#else
+#define KPM_REBOOT_SYMBOL "sys_reboot"
+#endif
+
+#ifdef CONFIG_ARM64
+#define KPM_PARM1(r) ((r)->regs[0])
+#define KPM_PARM2(r) ((r)->regs[1])
+#define KPM_PARM4(r) ((r)->regs[3])
+#else
+#define KPM_PARM1(r) ((r)->di)
+#define KPM_PARM2(r) ((r)->si)
+#define KPM_PARM4(r) ((r)->cx)
+#endif
+
+/* ---------------- control ABI ---------------- */
+
+#define KPM_CMD_LOAD     1
+#define KPM_CMD_UNLOAD   2
+#define KPM_CMD_NUM      3
+#define KPM_CMD_LIST     4
+#define KPM_CMD_INFO     5
+#define KPM_CMD_CONTROL  6
+#define KPM_CMD_VERSION  7
 
 struct kpm_cmd {
     __aligned_u64 __user control_code;
@@ -71,11 +90,7 @@ struct kpm_cmd {
     __aligned_u64 __user result_code;
 };
 
-/*
- * 'P' instead of the manager's 'K': _IOWR('P', 1, struct kpm_cmd). A
- * different type letter means the manager's ioctl handler never sees this
- * command even if both nodes were somehow the same file.
- */
+/* 'P' rather than the manager's 'K' so a resident manager never sees it. */
 #define KPM_IOCTL _IOWR('P', 1, struct kpm_cmd)
 
 #define KPM_NAME_MAX 256
@@ -83,34 +98,17 @@ struct kpm_cmd {
 #define KPM_LIST_MAX 1024
 #define KPM_INFO_MAX 256
 
-/* ---------------------------------------------------------------------- */
-/* Device state                                                           */
-/* ---------------------------------------------------------------------- */
-
-static dev_t kpm_devno;
-static struct cdev kpm_cdev;
-static struct class *kpm_class;
-static struct device *kpm_device;
-
-/* Serialises LOAD/UNLOAD/CONTROL and the list walks. */
 static DEFINE_MUTEX(kpm_lock);
-
-static char *kpm_path;
-static char *kpm_args;
-static bool kpm_autoload = true;
-
-module_param(kpm_path, charp, 0444);
-MODULE_PARM_DESC(kpm_path, "Absolute path of the .kpm file to load on module init");
-module_param(kpm_args, charp, 0444);
-MODULE_PARM_DESC(kpm_args, "Argument string passed to the KPM init callback");
-module_param(kpm_autoload, bool, 0444);
-MODULE_PARM_DESC(kpm_autoload, "Load kpm_path during module init (default 1)");
-
 extern int kpm_kpver;
 
-/* ---------------------------------------------------------------------- */
-/* Helpers                                                                */
-/* ---------------------------------------------------------------------- */
+/* ---------------- access ---------------- */
+
+static bool kpm_allowed(void)
+{
+    return capable(CAP_SYS_BOOT) || uid_eq(current_euid(), GLOBAL_ROOT_UID);
+}
+
+/* ---------------- helpers ---------------- */
 
 static long kpm_get_user_string(const void __user *uarg, char *dst, size_t cap)
 {
@@ -195,19 +193,15 @@ static int kpm_do_list(void __user *u_buf, unsigned long cap, int *out)
         rc = len;
         goto out_free;
     }
-
     if ((unsigned long)len > cap)
         len = (int)cap;
-
     if (copy_to_user(u_buf, names, len)) {
         rc = -EFAULT;
         goto out_free;
     }
-
     if (out)
         *out = len;
     rc = 0;
-
 out_free:
     kfree(names);
     return rc;
@@ -224,25 +218,20 @@ static int kpm_do_info(const void __user *u_name, void __user *u_buf,
     rc = kpm_get_user_string(u_name, name, sizeof(name));
     if (rc < 0)
         return (int)rc;
-
     if (!u_buf || cap == 0 || cap > KPM_INFO_MAX)
         return -EINVAL;
 
     memset(info, 0, sizeof(info));
-
     mutex_lock(&kpm_lock);
     len = kpm_get_module_info(name, info, sizeof(info));
     mutex_unlock(&kpm_lock);
 
     if (len < 0)
         return len;
-
     if ((unsigned long)len > cap)
         len = (int)cap;
-
     if (copy_to_user(u_buf, info, len))
         return -EFAULT;
-
     if (out)
         *out = len;
     return 0;
@@ -288,18 +277,14 @@ static int kpm_do_version(void __user *u_buf, unsigned long cap, int *out)
     len = strlen(buf) + 1;
     if ((unsigned long)len > cap)
         len = (int)cap;
-
     if (copy_to_user(u_buf, buf, len))
         return -EFAULT;
-
     if (out)
         *out = len;
     return 0;
 }
 
-/* ---------------------------------------------------------------------- */
-/* Dispatch                                                               */
-/* ---------------------------------------------------------------------- */
+/* ---------------- dispatch ---------------- */
 
 static long kpm_dispatch(struct kpm_cmd __user *ucmd)
 {
@@ -308,9 +293,10 @@ static long kpm_dispatch(struct kpm_cmd __user *ucmd)
     int result = 0;
     int rc = 0;
 
+    if (!kpm_allowed())
+        return -EPERM;
     if (copy_from_user(&cmd, ucmd, sizeof(cmd)))
         return -EFAULT;
-
     if (!cmd.control_code)
         return -EINVAL;
     if (get_user(code, (unsigned long __user *)cmd.control_code))
@@ -354,28 +340,28 @@ static long kpm_dispatch(struct kpm_cmd __user *ucmd)
         result = rc;
         pr_err("kpm: cmd %lu transport error %d\n", code, rc);
     }
-
     if (cmd.result_code && put_user(result, (int __user *)cmd.result_code))
         return -EFAULT;
-
     return 0;
 }
 
-static long kpm_dev_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+static long kpm_fd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     if (cmd != KPM_IOCTL)
         return -ENOTTY;
     return kpm_dispatch((struct kpm_cmd __user *)arg);
 }
 
-static ssize_t kpm_dev_read(struct file *file, char __user *buf,
-                            size_t count, loff_t *ppos)
+static ssize_t kpm_fd_read(struct file *file, char __user *buf,
+                           size_t count, loff_t *ppos)
 {
     char tmp[64];
     int len;
 
     if (*ppos > 0)
         return 0;
+    if (!kpm_allowed())
+        return -EPERM;
 
     mutex_lock(&kpm_lock);
     len = scnprintf(tmp, sizeof(tmp), "%d\n", kpm_get_module_nums());
@@ -385,27 +371,103 @@ static ssize_t kpm_dev_read(struct file *file, char __user *buf,
         len = (int)count;
     if (copy_to_user(buf, tmp, len))
         return -EFAULT;
-
     *ppos += len;
     return len;
 }
 
-static int kpm_dev_open(struct inode *inode, struct file *file) { return 0; }
-static int kpm_dev_release(struct inode *inode, struct file *file) { return 0; }
-
 static const struct file_operations kpm_fops = {
     .owner          = THIS_MODULE,
-    .open           = kpm_dev_open,
-    .release        = kpm_dev_release,
-    .read           = kpm_dev_read,
-    .unlocked_ioctl = kpm_dev_ioctl,
-    .compat_ioctl   = kpm_dev_ioctl,
+    .read           = kpm_fd_read,
+    .unlocked_ioctl = kpm_fd_ioctl,
+    .compat_ioctl   = kpm_fd_ioctl,
     .llseek         = noop_llseek,
 };
 
-/* ---------------------------------------------------------------------- */
-/* Lifecycle                                                              */
-/* ---------------------------------------------------------------------- */
+/* ---------------- fd install via task_work ---------------- */
+
+struct kpm_install_tw {
+    struct callback_head cb;
+    int __user *outp;
+};
+
+static int kpm_install_fd(void)
+{
+    struct file *filp;
+    int fd;
+
+    fd = get_unused_fd_flags(O_CLOEXEC);
+    if (fd < 0)
+        return fd;
+
+    filp = anon_inode_getfile("[kpm_standalone]", &kpm_fops, NULL,
+                              O_RDWR | O_CLOEXEC);
+    if (IS_ERR(filp)) {
+        put_unused_fd(fd);
+        return PTR_ERR(filp);
+    }
+    fd_install(fd, filp);
+    return fd;
+}
+
+static void kpm_install_tw_func(struct callback_head *cb)
+{
+    struct kpm_install_tw *tw = container_of(cb, struct kpm_install_tw, cb);
+    int fd = kpm_install_fd();
+
+    if (fd >= 0) {
+        if (copy_to_user(tw->outp, &fd, sizeof(fd))) {
+            ksys_close(fd);
+            pr_err("kpm: install fd reply failed\n");
+        } else {
+            pr_info("kpm: installed fd %d for pid %d\n", fd, current->pid);
+        }
+    } else {
+        pr_err("kpm: install fd failed: %d\n", fd);
+    }
+    kfree(tw);
+}
+
+static int kpm_reboot_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    int magic1 = (int)KPM_PARM1(regs);
+    int magic2 = (int)KPM_PARM2(regs);
+
+    if (magic1 == (int)KSU_INSTALL_MAGIC1 && magic2 == (int)KSU_INSTALL_MAGIC2) {
+        struct kpm_install_tw *tw;
+        unsigned long arg4 = (unsigned long)KPM_PARM4(regs);
+
+        tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+        if (!tw)
+            return 0;
+
+        tw->outp = (int __user *)arg4;
+        tw->cb.func = kpm_install_tw_func;
+
+        if (task_work_add(current, &tw->cb, TWA_RESUME)) {
+            kfree(tw);
+            pr_warn("kpm: task_work_add failed\n");
+        }
+    }
+    return 0;
+}
+
+static struct kprobe kpm_reboot_kp = {
+    .symbol_name = KPM_REBOOT_SYMBOL,
+    .pre_handler = kpm_reboot_pre,
+};
+
+/* ---------------- lifecycle ---------------- */
+
+static char *kpm_path;
+static char *kpm_args;
+static bool kpm_autoload = true;
+
+module_param(kpm_path, charp, 0444);
+MODULE_PARM_DESC(kpm_path, "Optional .kpm to load during module init");
+module_param(kpm_args, charp, 0444);
+MODULE_PARM_DESC(kpm_args, "Argument string for that init-time load");
+module_param(kpm_autoload, bool, 0444);
+MODULE_PARM_DESC(kpm_autoload, "Load kpm_path during module init (default 1)");
 
 static int __init kpm_standalone_init(void)
 {
@@ -413,46 +475,23 @@ static int __init kpm_standalone_init(void)
     int rc;
 
     ksu_init_symbol_resolver();
-
     if (!find_kernel_symbol_exact("kallsyms_lookup_name")) {
-        pr_err("kpm: kallsyms_lookup_name unavailable; refusing to run\n");
+        pr_err("kpm: kallsyms_lookup_name unavailable\n");
         return -ENOENT;
     }
 
-    rc = alloc_chrdev_region(&kpm_devno, 0, 1, "kpm_standalone");
+    rc = register_kprobe(&kpm_reboot_kp);
     if (rc) {
-        pr_err("kpm: alloc_chrdev_region failed: %d\n", rc);
+        pr_err("kpm: register_kprobe(%s) failed: %d\n", KPM_REBOOT_SYMBOL, rc);
         return rc;
     }
 
-    cdev_init(&kpm_cdev, &kpm_fops);
-    kpm_cdev.owner = THIS_MODULE;
-
-    rc = cdev_add(&kpm_cdev, kpm_devno, 1);
-    if (rc) {
-        pr_err("kpm: cdev_add failed: %d\n", rc);
-        goto err_unregister;
-    }
-
-    kpm_class = class_create("kpm_standalone");
-    if (IS_ERR(kpm_class)) {
-        rc = PTR_ERR(kpm_class);
-        kpm_class = NULL;
-        goto err_cdev;
-    }
-
-    kpm_device = device_create(kpm_class, NULL, kpm_devno, NULL, "kpm_standalone");
-    if (IS_ERR(kpm_device)) {
-        rc = PTR_ERR(kpm_device);
-        kpm_device = NULL;
-        goto err_class;
-    }
-
-    pr_info("kpm: ready at /dev/kpm_standalone (kpver=%d ioctl=0x%08lx)\n",
-            kpm_kpver, (unsigned long)KPM_IOCTL);
+    pr_info("kpm: supercall armed (kpver=%d ioctl=0x%08lx magic=0x%x/0x%x)\n",
+            kpm_kpver, (unsigned long)KPM_IOCTL,
+            KSU_INSTALL_MAGIC1, KSU_INSTALL_MAGIC2);
 
     if (!kpm_autoload || !kpm_path || !*kpm_path) {
-        pr_info("kpm: no kpm_path given; node ready, nothing loaded\n");
+        pr_info("kpm: no kpm_path at insmod; use supercall\n");
         return 0;
     }
 
@@ -461,57 +500,29 @@ static int __init kpm_standalone_init(void)
     mutex_unlock(&kpm_lock);
 
     if (ret)
-        pr_err("kpm: init-time load '%s' failed: %ld (node still usable)\n",
-               kpm_path, ret);
+        pr_err("kpm: init-time load '%s' failed: %ld\n", kpm_path, ret);
     else
         pr_info("kpm: loaded '%s' args='%s'\n", kpm_path,
                 kpm_args ? kpm_args : "");
-
     return 0;
-
-err_class:
-    class_destroy(kpm_class);
-err_cdev:
-    cdev_del(&kpm_cdev);
-err_unregister:
-    unregister_chrdev_region(kpm_devno, 1);
-    return rc;
 }
 
 static void __exit kpm_standalone_exit(void)
 {
     int n;
 
-    if (kpm_device) {
-        device_destroy(kpm_class, kpm_devno);
-        kpm_device = NULL;
-    }
-    if (kpm_class) {
-        class_destroy(kpm_class);
-        kpm_class = NULL;
-    }
-    cdev_del(&kpm_cdev);
-    unregister_chrdev_region(kpm_devno, 1);
+    unregister_kprobe(&kpm_reboot_kp);
 
-    /*
-     * Unload resident KPMs after the node is gone (no new load races in) but
-     * before this module's text disappears: their code lives in memory we
-     * allocated and any hook they installed still points into it.
-     */
     mutex_lock(&kpm_lock);
     n = kpm_get_module_nums();
     if (n > 0) {
         char *names = kzalloc(KPM_LIST_MAX, GFP_KERNEL);
-
         if (names) {
             int len = kpm_list_modules(names, KPM_LIST_MAX);
-
             if (len > 0) {
                 char *p = names;
-
                 while (*p && p < names + KPM_LIST_MAX) {
                     int r = kpm_unload_module(p, NULL);
-
                     pr_info("kpm: unload '%s' -> %d\n", p, r);
                     p += strlen(p) + 1;
                 }
@@ -520,13 +531,12 @@ static void __exit kpm_standalone_exit(void)
         }
     }
     mutex_unlock(&kpm_lock);
-
-    pr_info("kpm: standalone loader unloaded\n");
+    pr_info("kpm: supercall loader unloaded\n");
 }
 
 module_init(kpm_standalone_init);
 module_exit(kpm_standalone_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Standalone KernelPatch KPM loader with its own /dev node");
+MODULE_DESCRIPTION("Standalone KernelPatch KPM loader driven by supercall");
 MODULE_AUTHOR("ported from SukiSU-KPM-Module / KernelPatch");
