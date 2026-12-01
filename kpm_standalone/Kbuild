@@ -17,12 +17,12 @@ kpm_standalone-objs += super_access.o
 kpm_standalone-objs += symbol_resolver.o
 
 ccflags-y += -I$(src)
-ccflags-y += -I$(src)/include
+ccflags-y += -I$(src)/uapi
+# super_access.c needs the kernel-internal fs/mount.h for struct mount /
+# mnt_namespace; $(srctree) is the DDK source tree in the container build.
+ccflags-y += -I$(srctree)
 
 # The ported loader uses the KernelPatch environment contract unconditionally.
 ccflags-y += -DCONFIG_KPM
 
-# Match the manager's build: KCFI needs the int(void) type id on every
-# function pointer call, and the ported code already emits the required
-# __kcfi_typeid_* stubs when built with clang.
 ccflags-y += -Wno-unused-function -Wno-unused-variable
