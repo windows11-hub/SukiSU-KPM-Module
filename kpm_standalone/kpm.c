@@ -416,7 +416,7 @@ static void kpm_install_tw_func(struct callback_head *cb)
 
     if (fd >= 0) {
         if (copy_to_user(tw->outp, &fd, sizeof(fd))) {
-            ksys_close(fd);
+            close_fd(fd);
             pr_err("kpm: install fd reply failed\n");
         } else {
             pr_info("kpm: installed fd %d for pid %d\n", fd, current->pid);
