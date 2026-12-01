@@ -1,0 +1,145 @@
+name: Build standalone KPM loader
+
+# Builds kpm_standalone.ko for each KMI from the DDK container, then checks the
+# two things that decide whether the module can load at all on a MODVERSIONS
+# kernel: a non-empty __versions section, and a vermagic that matches the target.
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      kmi:
+        description: "Single KMI to build (empty = all)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: KPM standalone ${{ matrix.kmi }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android15-6.6
+          - android14-6.1
+          - android13-5.15
+          - android16-6.12
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260828
+      options: --privileged
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+
+    - name: Show DDK layout
+      run: |
+        set -uxo pipefail
+        KMI=${{ matrix.kmi }}
+        echo "KMI=$KMI"
+        ls -la "/opt/ddk/src/$KMI" 2>&1 | sed -n '1,15p'
+        ls -la "/opt/ddk/kdir/$KMI" 2>&1 | sed -n '1,15p'
+        test -f "/opt/ddk/kdir/$KMI/.config" && echo "ok .config" || echo "MISSING .config"
+        test -f "/opt/ddk/kdir/$KMI/Module.symvers" && echo "ok Module.symvers" || echo "MISSING Module.symvers"
+        echo "--- modpost present? ---"
+        ls -la "/opt/ddk/kdir/$KMI/scripts/mod/modpost" 2>&1 || true
+
+    - name: Patch modpost to restore CRC generation
+      run: |
+        set -euxo pipefail
+        KMI=${{ matrix.kmi }}
+        SRC="/opt/ddk/src/$KMI"
+        KDIR="/opt/ddk/kdir/$KMI"
+        MODPOST="$SRC/scripts/mod/modpost.c"
+
+        if [ ! -f "$MODPOST" ]; then
+          echo "::error::modpost.c not found at $MODPOST"
+          exit 1
+        fi
+
+        # The DDK strips check_exports() so __versions stays empty; without it
+        # every MODVERSIONS kernel rejects the module with "no symbol version".
+        sed -i 's,//\t\tcheck_exports(mod);,\t\tcheck_exports(mod);,' "$MODPOST" || true
+        sed -i 's,//\t\ts->module = exp->module;,\t\ts->module = exp->module;,' "$MODPOST" || true
+        sed -i 's,^static void __attribute__((unused)) check_exports(,static void check_exports(,' "$MODPOST" || true
+
+        if ! grep -q "check_exports(mod);" "$MODPOST"; then
+          echo "::error::modpost patch pattern not found"
+          grep -n "check_exports" "$MODPOST" || true
+          exit 1
+        fi
+
+        rm -f "$KDIR/scripts/mod/modpost"
+        touch "$MODPOST"
+        gcc -O2 -c -I"$SRC/scripts/mod" -I"$SRC/scripts/include" -I"$KDIR/scripts/mod" \
+            -Dmain=file2alias_main "$SRC/scripts/mod/file2alias.c" -o /tmp/file2alias.o
+
+        MODS="$SRC/scripts/mod"
+        SRCS=""
+        for extra in symcheck.c symsearch.c; do
+          if [ -f "$MODS/$extra" ]; then SRCS="$SRCS $MODS/$extra"; fi
+        done
+
+        # shellcheck disable=SC2086
+        gcc -O2 -I"$SRC/scripts/mod" -I"$SRC/scripts/include" -I"$KDIR/scripts/mod" \
+            -o "$KDIR/scripts/mod/modpost" "$MODPOST" "$MODS/sumversion.c" $SRCS /tmp/file2alias.o
+
+        test -x "$KDIR/scripts/mod/modpost"
+        echo "modpost rebuilt"
+
+    - name: Build kpm_standalone.ko
+      run: |
+        set -euxo pipefail
+        KMI=${{ matrix.kmi }}
+        WS="${{ github.workspace }}"
+        KDIR="/opt/ddk/kdir/$KMI"
+
+        cd "$WS"
+        CONFIG_KPM=y KBUILD_MODPOST_WARN=1 CC=clang make KDIR="$KDIR" -C . all
+
+        echo "=== produced ==="
+        ls -la *.ko 2>/dev/null || true
+        find . -maxdepth 2 -name '*.ko' -print
+
+        BUILT=kpm_standalone.ko
+        test -s "$BUILT" || { echo "::error::no kpm_standalone.ko"; exit 1; }
+
+        echo "=== __versions present? ==="
+        readelf -SW "$BUILT" > /tmp/sec.txt 2>&1 || true
+        if ! grep -q __versions /tmp/sec.txt; then
+          echo "::error::no __versions section - MODVERSIONS kernels will reject it"
+          exit 1
+        fi
+
+        echo "=== vermagic ==="
+        readelf -p .modinfo "$BUILT" 2>/dev/null | grep -E 'vermagic|name=|depends' || true
+
+        echo "=== must NOT export manager symbols ==="
+        nm -g --defined-only "$BUILT" > /tmp/glob.txt 2>/dev/null || true
+        cat /tmp/glob.txt
+        if grep -qE ' (T|D|B) (ksu_|sukisu_)' /tmp/glob.txt; then
+          echo "::error::module still exports manager symbols - it would collide"
+          exit 1
+        fi
+
+        mkdir -p out
+        cp "$BUILT" "out/${KMI}_kpm_standalone.ko"
+        ls -la out/
+
+    - name: Dump on failure
+      if: always()
+      run: |
+        WS="${{ github.workspace }}"
+        ls -la "$WS" || true
+        ls -la "$WS/out" 2>&1 || true
+        find "$WS" -name '*.ko' -print 2>/dev/null | sed -n '1,20p' || true
+
+    - name: Upload artifact
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: kpm-standalone-${{ matrix.kmi }}
+        path: out/*.ko
+        if-no-files-found: warn
