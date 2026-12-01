@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Standalone KernelPatch KPM loader.
+#
+# Deliberately NOT part of kernelsu-objs: this object is its own module so it
+# can be insmod'ed next to any already-resident root manager. It exports only
+# its own kpm_* helpers and registers no device node, so it cannot collide with
+# the manager's symbol set or its ioctl minor.
+
+obj-m += kpm_standalone.o
+
+kpm_standalone-objs := kpm.o
+kpm_standalone-objs += kploader.o
+kpm_standalone-objs += kplo.o
+kpm_standalone-objs += compact.o
+kpm_standalone-objs += super_access.o
+kpm_standalone-objs += symbol_resolver.o
+
+ccflags-y += -I$(src)
+ccflags-y += -I$(src)/include
+
+# The ported loader uses the KernelPatch environment contract unconditionally.
+ccflags-y += -DCONFIG_KPM
+
+# Match the manager's build: KCFI needs the int(void) type id on every
+# function pointer call, and the ported code already emits the required
+# __kcfi_typeid_* stubs when built with clang.
+ccflags-y += -Wno-unused-function -Wno-unused-variable
