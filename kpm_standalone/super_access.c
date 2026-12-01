@@ -32,11 +32,12 @@
 #include <linux/netlink.h>
 #include <linux/sched.h>
 /*
- * <../fs/mount.h> is a kernel-internal header (struct mount / mnt_namespace)
- * and is not on the module include path. super_access only needs BTF-derived
- * offsets for the structs listed in dynamic_struct_infos, all of which are
- * declared by the linux/* headers above, so the internal header is dropped.
+ * struct mount and struct mnt_namespace are only fully defined in the kernel
+ * internal fs/mount.h. The DDK ships the full source tree and the Kbuild adds
+ * -I$(srctree), so the angle-bracket form resolves to $(srctree)/fs/mount.h;
+ * without it every offsetof() on those two structs is an incomplete-type error.
  */
+#include <fs/mount.h>
 #include "kpm.h"
 #include "compact.h"
 
