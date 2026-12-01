@@ -118,17 +118,30 @@ jobs:
         fi
         echo "target release: $TARGET"
 
-        # include/config/kernel.release is what UTS_RELEASE expands to;
-        # rewinding it here re-stamps every module built afterwards.
-        RELEASE_FILE="$KDIR/include/config/kernel.release"
-        if [ -f "$RELEASE_FILE" ]; then
-          echo "$TARGET" > "$RELEASE_FILE"
-          echo "rewrote $RELEASE_FILE"
-          cat "$RELEASE_FILE"
-        else
-          echo "::error::missing $RELEASE_FILE"
+        # UTS_RELEASE comes from the generated utsrelease.h, not from
+        # include/config/kernel.release. Rewriting the release file alone has
+        # no effect: the .modinfo vermagic is stamped from UTS_RELEASE at
+        # compile time from $(objtree)/include/generated/utsrelease.h.
+        GEN_UTS="$KDIR/include/generated/utsrelease.h"
+        CFG_UTS="$KDIR/include/config/utsrelease.h"
+
+        rewrote=0
+        for f in "$GEN_UTS" "$CFG_UTS"; do
+          if [ -f "$f" ]; then
+            sed -i "s|^#define UTS_RELEASE .*|#define UTS_RELEASE \"$TARGET\"|" "$f"
+            echo "--- $f"; grep UTS_RELEASE "$f" || true
+            rewrote=1
+          fi
+        done
+        if [ "$rewrote" = "0" ]; then
+          echo "::error::no utsrelease.h found under $KDIR/include"
+          ls -la "$KDIR/include/generated/" 2>&1 | head -20 || true
           exit 1
         fi
+
+        # kernel.release feeds scripts/; keep it consistent as well
+        REL="$KDIR/include/config/kernel.release"
+        [ -f "$REL" ] && echo "$TARGET" > "$REL" && cat "$REL" || true
 
     - name: Build kpm_standalone.ko
       run: |
